@@ -4,56 +4,95 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-MIP (Minimum Iterative Policy) is a PyTorch-based reinforcement learning framework focused on behavior cloning with flow matching. The project integrates with the Robomimic dataset and environment for training robotic manipulation policies.
+Implementation of **"Much Ado About Noising: Dispelling the Myths of Generative Robotic Control"** (arXiv:2512.01809). A PyTorch framework for behavior cloning with flow matching and related generative models. Supports multiple training objectives (flow, MIP, regression, consistency models, self-distillation variants) across Robomimic, Kitchen, and PushT benchmarks.
+
+- Paper: https://arxiv.org/abs/2512.01809
+- Dataset: https://huggingface.co/datasets/ChaoyiPan/mip-dataset
+- Checkpoints: https://huggingface.co/ChaoyiPan/mip-checkpoints
+
+## Environment
+
+This project uses **uv** for dependency management. All commands must be run through `uv run` to use the project's virtual environment.
+
+## Prerequisites
+
+```bash
+# Headless rendering (required on servers without display)
+export MUJOCO_GL=egl
+
+# System dependencies for MuJoCo rendering (if not installed)
+sudo apt-get install -y libglew-dev libosmesa6-dev patchelf
+
+# Kitchen tasks require specific MuJoCo version
+uv pip install "mujoco==3.1.6"
+```
 
 ## Commands
 
 ### Setup
 ```bash
-# Install dependencies
-pip install -e .
-
-# Install development dependencies
-pip install -e .[dev]
+uv sync
+uv sync --extra dev  # with dev dependencies
 ```
 
 ### Training
 ```bash
-# Train with default configuration
-python examples/train_robomimic.py
+# Robomimic (state observations)
+uv run examples/train_robomimic.py \
+    task=lift_ph_state \
+    network=chiunet \
+    optimization.loss_type=flow \
+    log.wandb_mode=online
 
-# Train with custom configuration
-python examples/train_robomimic.py task=lift_image  # For image-based observations
-python examples/train_robomimic.py optimization.batch_size=32  # Override batch size
-python examples/train_robomimic.py network=mlp  # Select network architecture
+# Robomimic (image observations)
+uv run examples/train_robomimic.py \
+    task=lift_ph_image \
+    network=chiunet \
+    optimization.batch_size=256
+
+# Kitchen / PushT
+uv run examples/train_kitchen.py task=kitchen_state
+uv run examples/train_pusht.py task=pusht_state
+
+# Debug mode (quick test)
+uv run examples/train_robomimic.py -cn exps/debug.yaml
+
+# Multi-run sweep
+uv run examples/train_robomimic.py task=lift_ph_state,can_ph_state --multirun
+```
+
+### Evaluation
+```bash
+# Evaluate checkpoint (abs action space, used in paper)
+uv run examples/train_robomimic.py \
+    task=lift_ph_state_abs \
+    mode=eval \
+    optimization.model_path="/path/to/checkpoint.pt"
+
+# Evaluate legacy checkpoint (delta_legacy action space)
+uv run examples/train_robomimic.py \
+    task=lift_ph_state_delta_legacy \
+    mode=eval \
+    optimization.model_path="/path/to/checkpoint.pt"
 ```
 
 ### Testing
 ```bash
-# Run all tests
-pytest
-
-# Run specific test file
-pytest mip/agent_test.py
-
-# Run tests with verbose output
-pytest -v
-
-# Run tests for a specific network
-pytest mip/networks/mlp_test.py
+uv run pytest                          # all tests
+uv run pytest mip/agent_test.py        # specific file
+uv run pytest -v                       # verbose
 ```
 
 ### Code Quality
 ```bash
-# Format code
-ruff format .
-
-# Lint code
-ruff check .
-
-# Fix linting issues automatically
-ruff check --fix .
+uv run ruff format .
+uv run ruff check .
+uv run ruff check --fix .
 ```
+
+## Reproducibility Note
+
+This codebase has migrated to latest dependencies and undergone code cleanup. Results may not exactly match paper numbers, but trends and conclusions hold. Original results used CleanDiffuser robomimic environment.
 
 ## Architecture
 
@@ -73,7 +112,7 @@ ruff check --fix .
 3. **Network Architecture** (`mip/networks/`)
    - All networks inherit from `BaseNetwork` and follow a consistent interface
    - Networks take (x, s, t, condition) and return (action, scalar) tuple
-   - Available networks: `mlp`, `vanilla_mlp` (more coming: `chitransformer`, `chiunet`, `dit`, `jannerunet`, `rnn`)
+   - Available networks: `mlp`, `vanilla_mlp`, `chitransformer`, `chiunet`, `sudeepdit`, `jannerunet`, `rnn`, `vanilla_rnn`
    - Networks are configured via `network_utils.get_network()`
 
 4. **Encoders** (`mip/encoders.py`)
@@ -133,12 +172,43 @@ The configuration uses Hydra with these main groups:
 
 Key configuration parameters:
 - `task.obs_type`: "state" or "image" (determines encoder type)
-- `task.horizon`: Action prediction horizon (typically 10)
+- `task.horizon`: Action prediction horizon (typically 10; ChiUNet rounds up to power of 2)
 - `task.obs_steps`: Observation history length (typically 2)
 - `task.act_steps`: Action execution steps (typically 8)
-- `optimization.loss_type`: Flow matching loss variant ("flow" default)
-- `optimization.gradient_steps`: Total training steps
-- `optimization.batch_size`: Training batch size
+- `optimization.loss_type`: Training objective (see below)
+- `optimization.gradient_steps`: Total training steps (default 300k)
+- `optimization.batch_size`: Training batch size (default 1024)
 - `network.network_type`: Network architecture selection
 - `network.emb_dim`: Embedding dimension for networks
 - `network.num_layers`: Number of network layers
+
+## Supported Training Objectives
+
+- `flow`: Standard continuous normalizing flow (9 NFEs at inference)
+- `regression`: Direct supervised learning baseline (1 NFE)
+- `straight_flow`: Flow variant with stochasticity injection only (1 NFE)
+- `mip`: Minimum Iterative Policy — two-step sampling (2 NFEs)
+- `tsd`: Two-Stage Denoising (2 NFEs)
+- `ctm`: Consistency Trajectory Model (2 NFEs, requires 2x training time)
+- `lmd`: Lagrangian Map Distillation
+- `psd`: Progressive Self-Distillation
+- `lsd`: Lagrangian Self-Distillation
+- `esd`: Euler Self-Distillation
+- `mf`: Mean Flow
+
+## Action Space Variants
+
+Task configs exist in multiple action space variants:
+- `*_state` / `*_image`: Default (abs action)
+- `*_state_abs`: Explicit absolute action
+- `*_state_delta`: Delta action space
+- `*_state_delta_legacy`: Legacy delta (some released checkpoints use this)
+- `*_state_rel`: Relative action space
+
+Paper results use `abs` action space. Released checkpoints may use `delta_legacy`.
+
+## Known Issues
+
+- CUDA graphs not supported for image-based tasks (requires static tensor shapes)
+- Kitchen tasks require MuJoCo 3.1.6
+- `MUJOCO_GL=egl` required on headless machines (set in train script as `osmesa` by default; override with env var if EGL available)

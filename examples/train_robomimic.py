@@ -15,8 +15,9 @@ import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 # Set MuJoCo rendering backend before importing any robomimic/mujoco modules
-# Try OSMesa for headless rendering (software rendering, more compatible but slower)
-os.environ["MUJOCO_GL"] = "osmesa"  # noqa: E402
+# Respect user's env var if set; default to osmesa for headless rendering
+if "MUJOCO_GL" not in os.environ:
+    os.environ["MUJOCO_GL"] = "osmesa"  # noqa: E402
 
 # Import mip modules after setting environment variables
 from mip.action_utils import action_rel_to_abs, get_eef_state_from_obs  # noqa: E402

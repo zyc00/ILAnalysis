@@ -19,10 +19,14 @@ class FlowMap(nn.Module):
         self,
         net: nn.Module,
         reference_net: nn.Module | None = None,
+        reference_encoder: nn.Module | None = None,
+        inter_layer_norm: nn.Module | None = None,
     ):
         super().__init__()
         self.net = net
         self.reference_net = reference_net
+        self.reference_encoder = reference_encoder
+        self.inter_layer_norm = inter_layer_norm
 
     def forward(
         self,

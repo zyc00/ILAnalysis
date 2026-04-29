@@ -79,7 +79,7 @@ def make_robomimic_env(task_config: TaskConfig, idx, render=False, seed=None):
                 render=False,
                 render_offscreen=enable_render
                 if task_config.obs_type == "image"
-                else False,
+                else task_config.save_video,
                 use_image_obs=enable_render
                 if task_config.obs_type == "image"
                 else False,

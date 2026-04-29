@@ -39,7 +39,53 @@ class TrainingAgent:
         self.interpolant = Interpolant(config.optimization.interp_type)
         net = get_network(config.network, config.task)
         report_parameters(net, model_name="Action Network")
-        self.flow_map = FlowMap(net).to(config.optimization.device)
+
+        # For regression_refine: load frozen reference net + encoder from stage-1 checkpoint
+        reference_net = None
+        self.reference_encoder = None
+        ref_path = getattr(config.optimization, "reference_model_path", None)
+        needs_ref = config.optimization.loss_type in [
+            "regression_two_step", "regression_two_step_noise", "regression_two_step_ln",
+            "regression_refine", "mip_stage2", "mip_stage2_coarse", "mip_stage2_coarse_noise",
+            "mip_stage2_coarse_noise_noobs",
+        ]
+        if ref_path is None and needs_ref:
+            reference_net = get_network(config.network, config.task).to(config.optimization.device)
+            ref_encoder = get_encoder(config.network, config.task).to(config.optimization.device)
+            trainable_ref = config.optimization.loss_type in ["regression_two_step", "regression_two_step_noise", "regression_two_step_ln"]
+            if not trainable_ref:
+                reference_net.requires_grad_(False)
+                reference_net.eval()
+                ref_encoder.requires_grad_(False)
+                ref_encoder.eval()
+            self.reference_encoder = ref_encoder
+            loguru.logger.info("Random init reference net + encoder (no checkpoint)")
+        elif ref_path is not None:
+            reference_net = get_network(config.network, config.task).to(config.optimization.device)
+            ref_encoder = get_encoder(config.network, config.task).to(config.optimization.device)
+            ref_state = torch.load(ref_path, map_location=config.optimization.device, weights_only=False)
+            # Load net weights
+            ref_flow_state = {k.replace("net.", ""): v for k, v in ref_state["flow_map"].items() if k.startswith("net.")}
+            reference_net.load_state_dict(ref_flow_state)
+            # For regression_two_step: keep trainable. Otherwise freeze.
+            trainable_ref = config.optimization.loss_type in ["regression_two_step", "regression_two_step_noise", "regression_two_step_ln"]
+            if not trainable_ref:
+                reference_net.requires_grad_(False)
+                reference_net.eval()
+            # Load encoder weights
+            ref_encoder.load_state_dict(ref_state["encoder"])
+            if not trainable_ref:
+                ref_encoder.requires_grad_(False)
+                ref_encoder.eval()
+            self.reference_encoder = ref_encoder
+            loguru.logger.info(f"Loaded reference net + encoder from {ref_path}")
+
+        # Create inter-layer LayerNorm for two_step_ln variants
+        inter_ln = None
+        if config.optimization.loss_type in ["regression_two_step_ln"]:
+            inter_ln = torch.nn.LayerNorm(config.task.act_dim).to(config.optimization.device)
+
+        self.flow_map = FlowMap(net, reference_net=reference_net, reference_encoder=self.reference_encoder, inter_layer_norm=inter_ln).to(config.optimization.device)
         self.encoder = get_encoder(config.network, config.task).to(
             config.optimization.device
         )
@@ -61,6 +107,9 @@ class TrainingAgent:
             self.encoder_ema_detach = None
 
         params = list(self.encoder.parameters()) + list(self.flow_map.parameters())
+        # For regression_two_step: also optimize reference_encoder
+        if self.reference_encoder is not None and config.optimization.loss_type in ["regression_two_step", "regression_two_step_noise", "regression_two_step_ln"]:
+            params += list(self.reference_encoder.parameters())
         self.optimizer = torch.optim.AdamW(
             params,
             lr=config.optimization.lr,
@@ -215,15 +264,27 @@ class TrainingAgent:
             delta_t = data["delta_t"]
 
             # Forward pass and compute loss
-            loss, _info = self.loss_fn(
-                self.config.optimization,
-                self.flow_map,
-                self.encoder,
-                self.interpolant,
-                act,
-                obs,
-                delta_t,
-            )
+            if self.reference_encoder is not None and self.config.optimization.loss_type in ["mip_stage2_coarse", "mip_stage2_coarse_noise", "regression_two_step", "regression_two_step_noise", "regression_two_step_ln"]:
+                loss, _info = self.loss_fn(
+                    self.config.optimization,
+                    self.flow_map,
+                    self.encoder,
+                    self.interpolant,
+                    act,
+                    obs,
+                    delta_t,
+                    reference_encoder=self.reference_encoder,
+                )
+            else:
+                loss, _info = self.loss_fn(
+                    self.config.optimization,
+                    self.flow_map,
+                    self.encoder,
+                    self.interpolant,
+                    act,
+                    obs,
+                    delta_t,
+                )
 
             # Backward pass
             loss.backward()

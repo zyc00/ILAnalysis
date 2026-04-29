@@ -44,6 +44,8 @@ class OptimizationConfig:
     )
     use_cudagraphs: bool = False  # Whether to use CUDA graphs (requires static shapes)
     auto_resume: bool = True  # Whether to automatically resume from checkpoint
+    dim_target_scale: list[float] | None = None  # Per-dim target scaling for regression_per_dim
+    reference_model_path: str | None = None  # Path to frozen stage-1 model for regression_refine
 
 
 @dataclass
@@ -53,7 +55,7 @@ class NetworkConfig:
     emb_dim: int = 512
     dropout: float = 0.1
     encoder_dropout: float = 0.0
-    encoder_type: str = "mlp"  # "mlp", "per_step_mlp", "identity"
+    encoder_type: str = "mlp"  # "mlp", "per_step_mlp", "res_mlp", "identity"
     expansion_factor: int = 4
     timestep_emb_dim: int = 128
     timestep_emb_type: str = "positional"  # Type of timestep embedding

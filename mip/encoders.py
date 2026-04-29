@@ -510,6 +510,82 @@ class MLPEncoder(BaseEncoder):
         return emb_features.reshape(obs.shape[0], self.To, self.emb_dim)
 
 
+class ResMLPBlock(nn.Module):
+    """Pre-norm residual MLP block: x -> x + fc2(act(fc1(LN(x))))."""
+
+    def __init__(self, dim: int, hidden_dim: int, act: nn.Module):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, hidden_dim)
+        self.act = act
+        self.fc2 = nn.Linear(hidden_dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        h = self.fc1(h)
+        h = self.act(h)
+        h = self.fc2(h)
+        return x + h
+
+
+class ResMLPEncoder(BaseEncoder):
+    """Deep residual MLP encoder (ResNet-style for 1D state inputs).
+
+    Pre-norm residual blocks let gradients flow through many layers, so this
+    can go much deeper than a plain MLP without optimization issues. Input /
+    output contract matches MLPEncoder: (B, To, obs_dim) or dict -> (B, To, emb_dim).
+    """
+
+    def __init__(
+        self,
+        obs_dim: int,
+        emb_dim: int,
+        To: int,
+        num_blocks: int,
+        expansion: int = 4,
+        act: nn.Module | None = None,
+        dropout: float = 0.25,
+    ):
+        super().__init__()
+        self.dropout = dropout
+        self.To = To
+        self.emb_dim = emb_dim
+        act = act if act is not None else nn.SiLU()
+        dim = emb_dim * To
+        self.input_proj = nn.Linear(obs_dim * To, dim)
+        self.blocks = nn.ModuleList(
+            [ResMLPBlock(dim, dim * expansion, act) for _ in range(num_blocks)]
+        )
+        self.final_norm = nn.LayerNorm(dim)
+
+    def forward(self, obs: torch.Tensor | dict, mask: torch.Tensor = None):
+        if isinstance(obs, dict):
+            keys = sorted(obs.keys())
+            obs_list = [obs[k] for k in keys]
+        else:
+            obs_list = [obs]
+        flattened = [t.reshape(t.shape[0], -1) for t in obs_list]
+        obs = torch.cat(flattened, dim=-1)
+
+        mask = at_least_ndim(
+            get_mask(
+                mask,
+                (obs.shape[0],),
+                self.dropout,
+                self.training,
+                obs.device,
+            ),
+            obs.dim(),
+        )
+
+        h = self.input_proj(obs)
+        for block in self.blocks:
+            h = block(h)
+        h = self.final_norm(h)
+        h = h * mask
+        return h.reshape(obs.shape[0], self.To, self.emb_dim)
+
+
 class PerStepMLPEncoder(BaseEncoder):
     """Apply an MLP to each timestep independently (no time mixing)."""
 

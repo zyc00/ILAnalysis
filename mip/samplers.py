@@ -16,7 +16,7 @@ from mip.torch_utils import at_least_ndim
 def get_default_step_list(loss_type: str):
     if loss_type in ["flow", "ctm", "lmd", "psd", "lsd", "esd", "mf"]:
         return 3 ** np.arange(2, -1, -1)
-    elif loss_type in ["regression", "mip", "tsd", "straight_flow"]:
+    elif loss_type in ["regression", "regression_obs_aug", "regression_log", "regression_sqrt", "regression_truncated", "regression_cauchy", "regression_cauchy_adaptive", "regression_cauchy_clamp", "regression_cauchy_jac", "regression_cauchy_mse", "regression_cauchy_norm", "regression_geman_adaptive", "regression_distill", "regression_invsqrt", "regression_invsqrt_clamp", "regression_invsqrt_clamp_norm", "regression_power", "regression_quartroot", "regression_tanh", "regression_geman", "regression_welsch", "regression_berhu", "regression_arm_only", "regression_xyz_only", "regression_grip_only", "regression_refine", "regression_per_dim", "mip", "mip_coarse_noise", "mip_stage2", "mip_stage2_coarse", "mip_stage2_coarse_noise", "mip_stage2_coarse_cauchy", "mip_stage2_coarse_noise_noobs", "regression_two_step", "regression_two_step_noise", "regression_two_step_ln", "tsd", "rr", "straight_flow"]:
         return [1]
     else:
         raise NotImplementedError(f"Loss type {loss_type} not implemented.")
@@ -25,9 +25,19 @@ def get_default_step_list(loss_type: str):
 def get_sampler(loss_type: str):
     if loss_type == "flow":
         return ode_sampler
-    elif loss_type in ["regression", "straight_flow"]:
+    elif loss_type in ["regression", "regression_obs_aug", "regression_log", "regression_sqrt", "regression_truncated", "regression_cauchy", "regression_cauchy_adaptive", "regression_cauchy_clamp", "regression_cauchy_jac", "regression_cauchy_mse", "regression_cauchy_norm", "regression_geman_adaptive", "regression_distill", "regression_invsqrt", "regression_invsqrt_clamp", "regression_invsqrt_clamp_norm", "regression_power", "regression_quartroot", "regression_tanh", "regression_geman", "regression_welsch", "regression_berhu", "regression_arm_only", "regression_xyz_only", "regression_grip_only", "straight_flow"]:
         return regression_sampler
-    elif loss_type in ["tsd", "mip"]:
+    elif loss_type == "regression_refine":
+        return regression_refine_sampler
+    elif loss_type == "mip_stage2_coarse_cauchy":
+        return mip_stage2_sampler
+    elif loss_type == "mip_stage2_coarse_noise_noobs":
+        return mip_stage2_noobs_sampler
+    elif loss_type in ["mip_stage2", "mip_stage2_coarse", "mip_stage2_coarse_noise", "regression_two_step", "regression_two_step_noise", "regression_two_step_ln"]:
+        return mip_stage2_ln_sampler
+    elif loss_type == "regression_per_dim":
+        return regression_per_dim_sampler
+    elif loss_type in ["tsd", "mip", "mip_coarse_noise", "regression_cauchy_two_step", "rr"]:
         return mip_sampler
     elif loss_type in ["lmd", "ctm", "psd", "lsd", "esd", "mf"]:
         return flow_map_sampler
@@ -114,6 +124,145 @@ def regression_sampler(
     t = torch.zeros(bs, device=act_0.device)
     obs_emb = encoder(obs, None)
     act = flow_map.get_velocity(t, act_zeros, obs_emb)
+    return act
+
+
+def mip_stage2_sampler(
+    config: OptimizationConfig,
+    flow_map: FlowMap,
+    encoder: BaseEncoder,
+    act_0: torch.Tensor,
+    obs: torch.Tensor,
+):
+    """Two-step: regression (reference_net + reference_encoder), then stage2 (net + encoder)."""
+    bs = act_0.shape[0]
+    act_zeros = torch.zeros_like(act_0, device=act_0.device)
+    t0 = torch.zeros(bs, device=act_0.device)
+    t1 = torch.full((bs,), config.t_two_step, device=act_0.device)
+
+    # Step 1: use reference_encoder for reference_net (decoupled)
+    ref_encoder = flow_map.reference_encoder
+    if ref_encoder is not None:
+        with torch.no_grad():
+            ref_obs_emb = ref_encoder(obs, None)
+            coarse = flow_map.get_reference_velocity(t0, act_zeros, ref_obs_emb)
+    else:
+        obs_emb = encoder(obs, None)
+        with torch.no_grad():
+            coarse = flow_map.get_reference_velocity(t0, act_zeros, obs_emb)
+
+    # Step 2: use stage2's own encoder
+    obs_emb = encoder(obs, None)
+    refined = flow_map.get_velocity(t1, coarse, obs_emb)
+
+    return refined
+
+
+def mip_stage2_noobs_sampler(
+    config: OptimizationConfig,
+    flow_map: FlowMap,
+    encoder: BaseEncoder,
+    act_0: torch.Tensor,
+    obs: torch.Tensor,
+):
+    """Two-step: pass1 with obs, pass2 with zeroed obs."""
+    bs = act_0.shape[0]
+    act_zeros = torch.zeros_like(act_0, device=act_0.device)
+    t0 = torch.zeros(bs, device=act_0.device)
+    t1 = torch.full((bs,), config.t_two_step, device=act_0.device)
+
+    ref_encoder = flow_map.reference_encoder
+    if ref_encoder is not None:
+        with torch.no_grad():
+            ref_obs_emb = ref_encoder(obs, None)
+            coarse = flow_map.get_reference_velocity(t0, act_zeros, ref_obs_emb)
+    else:
+        obs_emb = encoder(obs, None)
+        with torch.no_grad():
+            coarse = flow_map.get_reference_velocity(t0, act_zeros, obs_emb)
+
+    # Step 2: zero obs
+    obs_emb = encoder(obs, None)
+    obs_emb = torch.zeros_like(obs_emb)
+    refined = flow_map.get_velocity(t1, coarse, obs_emb)
+
+    return refined
+
+
+def mip_stage2_ln_sampler(
+    config: OptimizationConfig,
+    flow_map: FlowMap,
+    encoder: BaseEncoder,
+    act_0: torch.Tensor,
+    obs: torch.Tensor,
+):
+    """Two-step with optional LayerNorm between passes."""
+    bs = act_0.shape[0]
+    act_zeros = torch.zeros_like(act_0, device=act_0.device)
+    t0 = torch.zeros(bs, device=act_0.device)
+    t1 = torch.full((bs,), config.t_two_step, device=act_0.device)
+
+    ref_encoder = flow_map.reference_encoder
+    if ref_encoder is not None:
+        with torch.no_grad():
+            ref_obs_emb = ref_encoder(obs, None)
+            coarse = flow_map.get_reference_velocity(t0, act_zeros, ref_obs_emb)
+    else:
+        obs_emb = encoder(obs, None)
+        with torch.no_grad():
+            coarse = flow_map.get_reference_velocity(t0, act_zeros, obs_emb)
+
+    # Apply LayerNorm if present
+    if flow_map.inter_layer_norm is not None:
+        coarse = flow_map.inter_layer_norm(coarse)
+
+    obs_emb = encoder(obs, None)
+    refined = flow_map.get_velocity(t1, coarse, obs_emb)
+    return refined
+
+
+def regression_refine_sampler(
+    config: OptimizationConfig,
+    flow_map: FlowMap,
+    encoder: BaseEncoder,
+    act_0: torch.Tensor,
+    obs: torch.Tensor,
+):
+    """Two-stage: coarse from reference_net, then refine."""
+    bs = act_0.shape[0]
+    act_zeros = torch.zeros_like(act_0, device=act_0.device)
+    t = torch.zeros(bs, device=act_0.device)
+    obs_emb = encoder(obs, None)
+
+    # Stage 1: coarse prediction from frozen reference net
+    with torch.no_grad():
+        coarse = flow_map.get_reference_velocity(t, act_zeros, obs_emb)
+
+    # Stage 2: refine
+    refined = flow_map.get_velocity(t, coarse, obs_emb)
+    return refined
+
+
+def regression_per_dim_sampler(
+    config: OptimizationConfig,
+    flow_map: FlowMap,
+    encoder: BaseEncoder,
+    act_0: torch.Tensor,
+    obs: torch.Tensor,
+):
+    """Regression sampler that undoes per-dim target scaling."""
+    bs = act_0.shape[0]
+    act_zeros = torch.zeros_like(act_0, device=act_0.device)
+    t = torch.zeros(bs, device=act_0.device)
+    obs_emb = encoder(obs, None)
+    act = flow_map.get_velocity(t, act_zeros, obs_emb)
+
+    # Undo target scaling: network predicts act*scale, so divide by scale
+    scale = getattr(config, "dim_target_scale", None)
+    if scale is not None:
+        scale_t = torch.tensor(scale, device=act.device, dtype=act.dtype)
+        act = act / scale_t
+
     return act
 
 

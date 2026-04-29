@@ -269,6 +269,20 @@ def train(config: Config, envs, dataset, agent, logger, resume_state=None):
             logger.log(metrics, category="eval")
             agent.train()
 
+    # Save final checkpoint at end of training
+    training_state = {
+        "n_gradient_step": config.optimization.gradient_steps,
+        "best_metrics": best_metrics,
+        "eval_history": eval_history,
+    }
+    logger.save_global_checkpoint(
+        agent,
+        checkpoint_base_name + "_final",
+        0,
+        training_state=training_state,
+    )
+    loguru.logger.info(f"Saved final checkpoint: {checkpoint_base_name}_final")
+
 
 def eval(config: Config, envs, dataset, agent, logger, num_steps=1):
     """Standalone inference function to evaluate a trained agent and optionally save a video.
